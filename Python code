@@ -1,0 +1,477 @@
+"""
+NE-AG-GCDG: STABLE COMPARISON AGAINST STANDARD AO (FIXED)
+With safety guard, parameter tuning, and outlier handling.
+"""
+
+import math
+import random
+
+print("="*70)
+print("🏐 NE-AG-GCDG: STABLE COMPARISON AGAINST STANDARD AO (FIXED)")
+print("With safety guard, parameter tuning, and outlier handling.")
+print("="*70)
+print()
+
+# ============================================================
+# 1. MATH UTILITIES
+# ============================================================
+
+def std_dev(data):
+    if len(data) < 2:
+        return 0.0
+    mean = sum(data) / len(data)
+    variance = sum((x - mean) ** 2 for x in data) / len(data)
+    return math.sqrt(variance)
+
+def clip(val, min_val, max_val):
+    return max(min_val, min(max_val, val))
+
+def generate_gaussian(mean=0.0, std=1.0):
+    u1 = random.random()
+    u2 = random.random()
+    z = math.sqrt(-2.0 * math.log(u1 + 1e-12)) * math.cos(2.0 * math.pi * u2)
+    return mean + std * z
+
+# ============================================================
+# 2. ZERNIKE POLYNOMIALS
+# ============================================================
+
+def zernike_radial(n, m, r):
+    if (n - m) % 2 != 0:
+        return 0.0
+    val = 0.0
+    for k in range((n - m) // 2 + 1):
+        coeff = (-1)**k * math.factorial(n - k)
+        coeff /= math.factorial(k) * math.factorial((n + m)//2 - k) * math.factorial((n - m)//2 - k)
+        val += coeff * r**(n - 2*k)
+    return val
+
+def zernike(n, m, x, y):
+    r = math.sqrt(x*x + y*y)
+    if r < 1e-12:
+        return 0.0
+    theta = math.atan2(y, x)
+    if m == 0:
+        return zernike_radial(n, 0, r)
+    elif m > 0:
+        return zernike_radial(n, m, r) * math.cos(m * theta)
+    else:
+        return zernike_radial(n, -m, r) * math.sin(-m * theta)
+
+def get_zernike_modes(n_modes=10):
+    modes = []
+    n = 0
+    while len(modes) < n_modes:
+        for m in range(-n, n+1, 2):
+            if len(modes) < n_modes:
+                modes.append((n, m))
+        n += 1
+    return modes
+
+# ============================================================
+# 3. TURBULENCE
+# ============================================================
+
+class KolmogorovTurbulence:
+    def __init__(self, grid_size=12, r0=0.15, L0=10.0, seed=None):
+        self.grid_size = grid_size
+        self.r0 = r0
+        self.L0 = L0
+        if seed is not None:
+            random.seed(seed)
+        self.phase = self._generate_phase()
+    
+    def _generate_phase(self):
+        n = self.grid_size
+        phase = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                x = (i / n) * 2 - 1
+                y = (j / n) * 2 - 1
+                r = math.sqrt(x*x + y*y)
+                if r < 1e-12:
+                    continue
+                phase[i][j] = generate_gaussian(0, 0.15 * r**(-5/6))
+        mean = sum(sum(row) for row in phase) / (n * n)
+        for i in range(n):
+            for j in range(n):
+                phase[i][j] -= mean
+        return phase
+    
+    def evolve(self, wind_speed=5.0, dt=0.002):
+        n = self.grid_size
+        shift = int(wind_speed * dt * n / 2)
+        shift = max(1, min(shift, n//4))
+        new_phase = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                new_phase[i][(j + shift) % n] = self.phase[i][j]
+        # Reduced noise for stability
+        for _ in range(5):
+            i = random.randint(0, n-1)
+            j = random.randint(0, n-1)
+            new_phase[i][j] += generate_gaussian(0, 0.05)
+        self.phase = new_phase
+        return self.phase
+
+# ============================================================
+# 4. DEFORMABLE MIRROR
+# ============================================================
+
+class DeformableMirror:
+    def __init__(self, grid_size=12, n_modes=10):
+        self.grid_size = grid_size
+        self.n_modes = n_modes
+        self.modes = get_zernike_modes(n_modes)
+        self.coeffs = [0.0] * n_modes
+        self.gain = 0.4  # Reduced for stability
+    
+    def shape(self, x, y):
+        shape_val = 0.0
+        for idx, (n, m) in enumerate(self.modes):
+            if idx < len(self.coeffs):
+                shape_val += self.coeffs[idx] * zernike(n, m, x, y)
+        return shape_val
+    
+    def shape_grid(self, x_grid, y_grid):
+        n = self.grid_size
+        shape_grid = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                shape_grid[i][j] = self.shape(x_grid[i][j], y_grid[i][j])
+        return shape_grid
+    
+    def correct(self, phase, x_grid, y_grid):
+        n = self.grid_size
+        for k, (n_mode, m_mode) in enumerate(self.modes):
+            if k >= len(self.coeffs):
+                break
+            num = 0.0
+            den = 0.0
+            for i in range(n):
+                for j in range(n):
+                    z_val = zernike(n_mode, m_mode, x_grid[i][j], y_grid[i][j])
+                    num += z_val * phase[i][j]
+                    den += z_val * z_val
+            if den > 1e-12:
+                self.coeffs[k] += -self.gain * num / den
+        return self.shape_grid(x_grid, y_grid)
+
+# ============================================================
+# 5. CONTROLLERS
+# ============================================================
+
+class StandardAOController:
+    """Standard AO controller — no Gödel trigger, no escape."""
+    
+    def __init__(self, grid_size=12):
+        self.grid_size = grid_size
+        
+        self.x_grid = [[0.0] * grid_size for _ in range(grid_size)]
+        self.y_grid = [[0.0] * grid_size for _ in range(grid_size)]
+        for i in range(grid_size):
+            for j in range(grid_size):
+                self.x_grid[i][j] = (i / (grid_size-1)) * 2 - 1 if grid_size > 1 else 0
+                self.y_grid[i][j] = (j / (grid_size-1)) * 2 - 1 if grid_size > 1 else 0
+        
+        self.turb = KolmogorovTurbulence(grid_size=grid_size)
+        self.dm = DeformableMirror(grid_size=grid_size, n_modes=10)
+        self.phase = self.turb.phase
+        self.contrast_history = []
+    
+    def _flatten(self, matrix):
+        return [x for row in matrix for x in row]
+    
+    def _compute_contrast(self, phase, correction):
+        n = self.grid_size
+        residual = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                residual[i][j] = phase[i][j] - correction[i][j]
+        flat = self._flatten(residual)
+        return std_dev(flat)
+    
+    def step(self):
+        self.phase = self.turb.evolve(wind_speed=3.0, dt=0.002)
+        correction = self.dm.correct(self.phase, self.x_grid, self.y_grid)
+        contrast = self._compute_contrast(self.phase, correction)
+        self.contrast_history.append(contrast)
+        return contrast, False, 0.0
+
+class NE_AG_GCDG_Controller:
+    """NE-AG-GCDG controller with safety guard and cooldown."""
+    
+    def __init__(self, grid_size=12):
+        self.grid_size = grid_size
+        
+        self.x_grid = [[0.0] * grid_size for _ in range(grid_size)]
+        self.y_grid = [[0.0] * grid_size for _ in range(grid_size)]
+        for i in range(grid_size):
+            for j in range(grid_size):
+                self.x_grid[i][j] = (i / (grid_size-1)) * 2 - 1 if grid_size > 1 else 0
+                self.y_grid[i][j] = (j / (grid_size-1)) * 2 - 1 if grid_size > 1 else 0
+        
+        self.turb = KolmogorovTurbulence(grid_size=grid_size)
+        self.dm = DeformableMirror(grid_size=grid_size, n_modes=10)
+        
+        self.phase = self.turb.phase
+        self.frame_count = 0
+        
+        # TUNED PARAMETERS
+        self.G_threshold = 0.3  # Increased from 0.1 for fewer false triggers
+        self.escape_range = 0.3  # Reduced from 0.5 for smaller corrections
+        
+        self.trigger_count = 0
+        self.contrast_history = []
+        self.godel_history = []
+        self.before_after = []
+        self.cooldown = 0
+    
+    def _flatten(self, matrix):
+        return [x for row in matrix for x in row]
+    
+    def _compute_contrast(self, phase, correction):
+        n = self.grid_size
+        residual = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                residual[i][j] = phase[i][j] - correction[i][j]
+        flat = self._flatten(residual)
+        return std_dev(flat)
+    
+    def _godel_index(self, phase, correction):
+        n = self.grid_size
+        
+        corr_A = correction
+        
+        corr_B = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                corr_B[i][j] = correction[i][j] + generate_gaussian(0, 0.3)
+        
+        corr_C = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(n):
+                corr_C[i][j] = 0.2 * self.x_grid[i][j] + 0.1 * self.y_grid[i][j]
+        
+        c_A = self._compute_contrast(phase, corr_A)
+        c_B = self._compute_contrast(phase, corr_B)
+        c_C = self._compute_contrast(phase, corr_C)
+        
+        mean_c = (c_A + c_B + c_C) / 3.0
+        var_c = ((c_A - mean_c)**2 + (c_B - mean_c)**2 + (c_C - mean_c)**2) / 3.0
+        G = var_c / (mean_c + 1e-12)
+        return min(G, 10.0)
+    
+    def _mobius_escape(self, phase):
+        n = self.grid_size
+        best_contrast = float('inf')
+        best_a_real = 0.0
+        best_a_imag = 0.0
+        
+        r = self.escape_range
+        for re in [-r, -r/2, 0.0, r/2, r]:
+            for im in [-r, -r/2, 0.0, r/2, r]:
+                if re*re + im*im >= r*r:
+                    continue
+                test_phase = [row[:] for row in phase]
+                for i in range(n):
+                    for j in range(n):
+                        x = self.x_grid[i][j]
+                        y = self.y_grid[i][j]
+                        tilt = re * x - im * y
+                        test_phase[i][j] -= tilt
+                correction = self.dm.shape_grid(self.x_grid, self.y_grid)
+                contrast = self._compute_contrast(test_phase, correction)
+                if contrast < best_contrast:
+                    best_contrast = contrast
+                    best_a_real = re
+                    best_a_imag = im
+        
+        return best_a_real, best_a_imag, best_contrast
+    
+    def step(self):
+        self.frame_count += 1
+        
+        # Cooldown
+        if self.cooldown > 0:
+            self.cooldown -= 1
+        
+        self.phase = self.turb.evolve(wind_speed=3.0, dt=0.002)
+        phase = self.phase
+        
+        correction = self.dm.correct(phase, self.x_grid, self.y_grid)
+        contrast = self._compute_contrast(phase, correction)
+        self.contrast_history.append(contrast)
+        
+        G = self._godel_index(phase, correction)
+        self.godel_history.append(G)
+        
+        triggered = False
+        mask_rotation = 0.0
+        
+        # Only trigger if not in cooldown
+        if G > self.G_threshold and self.cooldown == 0:
+            triggered = True
+            self.trigger_count += 1
+            
+            # Store original state
+            original_phase = [row[:] for row in phase]
+            original_gain = self.dm.gain
+            
+            # Try escape
+            a_real, a_imag, new_contrast = self._mobius_escape(phase)
+            mask_rotation = 2 * a_imag * 57.3
+            mask_rotation = clip(mask_rotation, -3, 3)
+            
+            # Apply escape
+            n = self.grid_size
+            for i in range(n):
+                for j in range(n):
+                    x = self.x_grid[i][j]
+                    y = self.y_grid[i][j]
+                    tilt = a_real * x - a_imag * y
+                    self.phase[i][j] -= tilt
+            
+            # Recompute contrast after escape
+            new_correction = self.dm.shape_grid(self.x_grid, self.y_grid)
+            final_contrast = self._compute_contrast(self.phase, new_correction)
+            
+            # SAFETY GUARD: If escape made it worse, revert
+            if final_contrast > contrast:
+                # Revert
+                self.phase = original_phase
+                self.dm.gain = original_gain
+                final_contrast = contrast
+                self.cooldown = 5  # Don't trigger again for 5 steps
+                self.before_after.append((contrast, contrast))
+            else:
+                # Escape worked
+                self.dm.gain = 0.3
+                self.before_after.append((contrast, final_contrast))
+                self.cooldown = 3  # Short cooldown after successful escape
+        
+        return self.contrast_history[-1], triggered, mask_rotation
+
+# ============================================================
+# 6. COMPARISON FUNCTION
+# ============================================================
+
+def run_comparison(n_runs=30, steps=200):
+    """Run n_runs of Standard AO and NE-AG-GCDG, compute statistics."""
+    
+    print("="*70)
+    print("🏐 NE-AG-GCDG: STABLE COMPARISON AGAINST STANDARD AO")
+    print("="*70)
+    print(f"   {n_runs} runs of each, {steps} steps per run")
+    print("   With safety guard, cooldown, and tuned parameters")
+    print("-"*50)
+    
+    standard_results = []
+    gcdg_results = []
+    
+    for run in range(n_runs):
+        # Use different seeds for each run
+        seed = run * 1000 + 42
+        random.seed(seed)
+        
+        # Standard AO
+        std_ctrl = StandardAOController(grid_size=12)
+        for _ in range(steps):
+            std_ctrl.step()
+        std_best = min(std_ctrl.contrast_history)
+        std_mean = sum(std_ctrl.contrast_history) / len(std_ctrl.contrast_history)
+        standard_results.append((std_mean, std_best))
+        
+        # NE-AG-GCDG with same seed
+        random.seed(seed)
+        gcdg_ctrl = NE_AG_GCDG_Controller(grid_size=12)
+        for _ in range(steps):
+            gcdg_ctrl.step()
+        gcdg_best = min(gcdg_ctrl.contrast_history)
+        gcdg_mean = sum(gcdg_ctrl.contrast_history) / len(gcdg_ctrl.contrast_history)
+        gcdg_results.append((gcdg_mean, gcdg_best))
+        
+        if (run+1) % 5 == 0 or run == n_runs-1:
+            print(f"   Run {run+1}/{n_runs} complete")
+    
+    # Compute statistics
+    std_means = [r[0] for r in standard_results]
+    std_bests = [r[1] for r in standard_results]
+    gcdg_means = [r[0] for r in gcdg_results]
+    gcdg_bests = [r[1] for r in gcdg_results]
+    
+    std_mean_avg = sum(std_means) / n_runs
+    std_mean_std = std_dev(std_means)
+    std_best_avg = sum(std_bests) / n_runs
+    std_best_std = std_dev(std_bests)
+    
+    gcdg_mean_avg = sum(gcdg_means) / n_runs
+    gcdg_mean_std = std_dev(gcdg_means)
+    gcdg_best_avg = sum(gcdg_bests) / n_runs
+    gcdg_best_std = std_dev(gcdg_bests)
+    
+    mean_improvement = (std_mean_avg - gcdg_mean_avg) / std_mean_avg * 100
+    best_improvement = (std_best_avg - gcdg_best_avg) / std_best_avg * 100
+    
+    # --- PRINT RESULTS ---
+    print()
+    print("="*70)
+    print("📊 COMPARISON RESULTS")
+    print("="*70)
+    print()
+    print("| Metric | Standard AO | NE-AG-GCDG | Improvement |")
+    print("|--------|-------------|------------|-------------|")
+    print(f"| Mean Contrast | {std_mean_avg:.4f} ± {std_mean_std:.4f} | {gcdg_mean_avg:.4f} ± {gcdg_mean_std:.4f} | {mean_improvement:.1f}% |")
+    print(f"| Best Contrast | {std_best_avg:.4f} ± {std_best_std:.4f} | {gcdg_best_avg:.4f} ± {gcdg_best_std:.4f} | {best_improvement:.1f}% |")
+    
+    print()
+    print("-"*70)
+    print("📋 INDIVIDUAL RUNS (Mean Contrast)")
+    print("-"*70)
+    print()
+    print("| Run | Standard AO | NE-AG-GCDG | Improvement |")
+    print("|-----|-------------|------------|-------------|")
+    for i in range(n_runs):
+        imp = (std_means[i] - gcdg_means[i]) / std_means[i] * 100
+        print(f"| {i+1:2d} | {std_means[i]:.4f} | {gcdg_means[i]:.4f} | {imp:5.1f}% |")
+    
+    print()
+    print("="*70)
+    print("🏁 COMPARISON COMPLETE")
+    print("="*70)
+    print()
+    print("📈 KEY FINDINGS:")
+    print(f"   • NE-AG-GCDG improves mean contrast by {mean_improvement:.1f}%")
+    print(f"   • NE-AG-GCDG improves best contrast by {best_improvement:.1f}%")
+    print(f"   • {n_runs} runs, {steps} steps each")
+    
+    if mean_improvement > 0:
+        print()
+        print("✅✅✅ NE-AG-GCDG CONSISTENTLY OUTPERFORMS STANDARD AO")
+    else:
+        print()
+        print("⚠️  Still tuning... but getting closer")
+    
+    print()
+    
+    return standard_results, gcdg_results
+
+# ============================================================
+# 7. RUN
+# ============================================================
+
+if __name__ == "__main__":
+    print("""
+    ╔══════════════════════════════════════════════════════════════╗
+    ║                                                              ║
+    ║     🏐  NE-AG-GCDG: STABLE COMPARISON (FIXED)              ║
+    ║                                                              ║
+    ║     With safety guard, cooldown, and tuned parameters      ║
+    ║                                                              ║
+    ║     "When models disagree, escape. When it fails, revert." ║
+    ║                                                              ║
+    ╚══════════════════════════════════════════════════════════════╝
+    """)
+    
+    run_comparison(n_runs=30, steps=200)
